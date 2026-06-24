@@ -11,7 +11,14 @@
  * Learn more at https://developers.cloudflare.com/workers/
  */
 
-import { fetchEpisodes, fetchProgramInfo, fetchPrograms, generatePodcastRSS } from './feed-generator';
+import {
+	fetchAllPrograms,
+	fetchEpisodes,
+	fetchProgramCapabilities,
+	fetchProgramInfo,
+	generatePodcastRSS,
+	PROGRAM_CAPABILITIES_BATCH_SIZE,
+} from './feed-generator';
 
 interface Env {
 	// Add any environment variables here if needed
@@ -347,6 +354,37 @@ function getProgramsHTML(): string {
 				document.getElementById('stats').textContent = \`Visar \${visibleCount} av \${programs.length} program\`;
 			}
 
+			async function fetchProgramCapabilitiesInBatches() {
+				const batchSize = ${PROGRAM_CAPABILITIES_BATCH_SIZE};
+				const batches = [];
+
+				for (let i = 0; i < programs.length; i += batchSize) {
+					batches.push(programs.slice(i, i + batchSize));
+				}
+
+				await Promise.all(
+					batches.map(async (batch) => {
+						const ids = batch.map((program) => program.id).join(',');
+						const response = await fetch(\`/api/programs/capabilities?ids=\${ids}\`);
+						if (!response.ok) {
+							throw new Error(\`Failed to load program capabilities (\${response.status})\`);
+						}
+
+						const capabilities = await response.json();
+						for (const program of batch) {
+							const capability = capabilities[program.id];
+							if (capability) {
+								program.hasPod = capability.hasPod;
+								program.hasBroadcast = capability.hasBroadcast;
+							}
+						}
+
+						renderProgramsTable();
+						filterPrograms();
+					})
+				);
+			}
+
 			async function fetchPrograms() {
 				try {
 					const response = await fetch('/api/programs');
@@ -361,6 +399,9 @@ function getProgramsHTML(): string {
 
 					renderProgramsTable();
 					filterPrograms();
+
+					document.getElementById('stats').textContent = \`Visar \${programs.length} program – laddar RSS-länkar...\`;
+					await fetchProgramCapabilitiesInBatches();
 				} catch (error) {
 					console.error('Failed to fetch programs:', error);
 					document.getElementById('loading').style.display = 'none';
@@ -395,8 +436,42 @@ export default {
 			const fileType = url.searchParams.get('filetype');
 
 			if (url.pathname === '/api/programs') {
-				const programs = await fetchPrograms();
+				const programs = await fetchAllPrograms();
 				return new Response(JSON.stringify(programs), {
+					status: 200,
+					headers: {
+						'Content-Type': 'application/json; charset=utf-8',
+						'Cache-Control': 'public, max-age=3600',
+					},
+				});
+			}
+
+			if (url.pathname === '/api/programs/capabilities') {
+				const idsParam = url.searchParams.get('ids');
+				if (!idsParam) {
+					return new Response('Missing ids parameter', {
+						status: 400,
+						headers: { 'Content-Type': 'text/plain' },
+					});
+				}
+
+				const programIds = idsParam.split(',').filter((id) => /^\d+$/.test(id));
+				if (programIds.length === 0) {
+					return new Response('No valid program ids provided', {
+						status: 400,
+						headers: { 'Content-Type': 'text/plain' },
+					});
+				}
+
+				if (programIds.length > PROGRAM_CAPABILITIES_BATCH_SIZE) {
+					return new Response(`Too many ids: max ${PROGRAM_CAPABILITIES_BATCH_SIZE} per request`, {
+						status: 400,
+						headers: { 'Content-Type': 'text/plain' },
+					});
+				}
+
+				const capabilities = await fetchProgramCapabilities(programIds);
+				return new Response(JSON.stringify(capabilities), {
 					status: 200,
 					headers: {
 						'Content-Type': 'application/json; charset=utf-8',

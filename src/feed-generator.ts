@@ -288,19 +288,28 @@ async function mapWithConcurrency<T, R>(
 	return results;
 }
 
-export async function fetchPrograms(): Promise<SRProgram[]> {
+/** Workers allow ~50 subrequests per invocation; keep batches under that limit. */
+export const PROGRAM_CAPABILITIES_BATCH_SIZE = 45;
+
+export async function fetchAllPrograms(): Promise<SRProgram[]> {
 	const data = await fetchSRData<{ items: SRApiProgram[] }>('/programs?skip=0&take=10000');
-	const apiPrograms = data.items ?? [];
 
-	const audioResults = await mapWithConcurrency(apiPrograms, 50, async (program) => ({
-		program,
-		audio: await fetchLatestEpisodeAudio(String(program.id)),
-	}));
-
-	return audioResults
-		.map(({ program, audio }) => mapApiProgram(program, audio))
-		.filter((program) => program.hasPod || program.hasBroadcast)
+	return (data.items ?? [])
+		.map((program) => mapApiProgram(program))
 		.sort((a, b) => a.name.localeCompare(b.name, 'sv'));
+}
+
+export async function fetchProgramCapabilities(
+	programIds: string[]
+): Promise<Record<string, { hasPod: boolean; hasBroadcast: boolean }>> {
+	const capabilities: Record<string, { hasPod: boolean; hasBroadcast: boolean }> = {};
+
+	await mapWithConcurrency(programIds, 10, async (programId) => {
+		const audio = await fetchLatestEpisodeAudio(programId);
+		capabilities[programId] = mapEpisodeAudioCapabilities(audio);
+	});
+
+	return capabilities;
 }
 
 export function generatePodcastRSS(
