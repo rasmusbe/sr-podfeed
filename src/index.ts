@@ -11,7 +11,7 @@
  * Learn more at https://developers.cloudflare.com/workers/
  */
 
-import { fetchProgramInfo, fetchSRData, generatePodcastRSS, type SREpisode } from './feed-generator';
+import { fetchEpisodes, fetchProgramInfo, fetchPrograms, generatePodcastRSS } from './feed-generator';
 
 interface Env {
 	// Add any environment variables here if needed
@@ -281,8 +281,8 @@ function getProgramsHTML(): string {
                 <tr data-name="\${program.name.toLowerCase()}" data-index="\${index}" data-archived="\${program.archived || false}">
                     <td><strong>\${program.name}</strong></td>
                     <td class="description">\${program.description || ''}</td>
-                    <td>\${program.haspod ? \`<a href="\${baseUrl}?programid=\${program.id}&filetype=download" class="pod-link" onclick="copyToClipboard(event, '\${baseUrl}?programid=\${program.id}&filetype=download')">Pod RSS</a>\` : '-'}</td>
-                    <td>\${program.hasondemand ? \`<a href="\${baseUrl}?programid=\${program.id}&filetype=broadcast" class="broadcast-link" onclick="copyToClipboard(event, '\${baseUrl}?programid=\${program.id}&filetype=broadcast')">Broadcast RSS</a>\` : '-'}</td>
+                    <td>\${program.hasPod ? \`<a href="\${baseUrl}?programid=\${program.id}&filetype=download" class="pod-link" onclick="copyToClipboard(event, '\${baseUrl}?programid=\${program.id}&filetype=download')">Pod RSS</a>\` : '-'}</td>
+                    <td>\${program.hasBroadcast ? \`<a href="\${baseUrl}?programid=\${program.id}&filetype=broadcast" class="broadcast-link" onclick="copyToClipboard(event, '\${baseUrl}?programid=\${program.id}&filetype=broadcast')">Broadcast RSS</a>\` : '-'}</td>
                 </tr>
             \`
 					)
@@ -349,76 +349,12 @@ function getProgramsHTML(): string {
 
 			async function fetchPrograms() {
 				try {
-					const apiUrl = 'https://api.sr.se/api/v2/programs/index?format=json&pagination=false';
+					const response = await fetch('/api/programs');
+					if (!response.ok) {
+						throw new Error(\`Failed to load programs (\${response.status})\`);
+					}
 
-					// Use JSONP to work around CORS issues
-					const callbackName = 'srProgramsCallback_' + Date.now();
-					const jsonpUrl = \`\${apiUrl}&callback=\${callbackName}\`;
-
-					// Create a promise-based JSONP implementation
-					const data = await new Promise((resolve, reject) => {
-						// Create a unique callback function
-						window[callbackName] = (data) => {
-							resolve(data);
-							// Clean up
-							delete window[callbackName];
-							document.head.removeChild(script);
-						};
-
-						// Create script tag
-						const script = document.createElement('script');
-						script.src = jsonpUrl;
-						script.onerror = () => {
-							reject(new Error('Failed to load programs data'));
-							delete window[callbackName];
-							document.head.removeChild(script);
-						};
-
-						// Set timeout
-						const timeout = setTimeout(() => {
-							reject(new Error('Request timed out'));
-							delete window[callbackName];
-							if (document.head.contains(script)) {
-								document.head.removeChild(script);
-							}
-						}, 10000); // 10 second timeout
-
-						// Override the callback to also clear timeout
-						const originalCallback = window[callbackName];
-						window[callbackName] = (data) => {
-							clearTimeout(timeout);
-							originalCallback(data);
-						};
-
-						// Add script to page
-						document.head.appendChild(script);
-					});
-
-					if (!data?.programs) throw new Error('No programs data received');
-
-					const programsData = Array.isArray(data.programs) ? data.programs : [data.programs];
-
-					programs = programsData
-						.map((program) => ({
-							id: String(program.id),
-							name: program.name || '',
-							description: program.description || '',
-							programimage: program.programimage || '',
-							programurl: program.programurl || '',
-							haspod: program.haspod || false,
-							hasondemand: program.hasondemand || false,
-							archived: program.archived || false,
-							category: program.programcategory
-								? {
-										id: program.programcategory.id,
-										name: program.programcategory.name,
-								  }
-								: undefined,
-						}))
-						.filter(program => program.haspod || program.hasondemand) // Only keep programs that have either pod or ondemand content
-						.sort((a, b) => {
-							return a.name.localeCompare(b.name, 'sv');
-						});
+					programs = await response.json();
 
 					document.getElementById('loading').style.display = 'none';
 					document.getElementById('content').style.display = 'block';
@@ -458,6 +394,17 @@ export default {
 			const programId = url.searchParams.get('programid');
 			const fileType = url.searchParams.get('filetype');
 
+			if (url.pathname === '/api/programs') {
+				const programs = await fetchPrograms();
+				return new Response(JSON.stringify(programs), {
+					status: 200,
+					headers: {
+						'Content-Type': 'application/json; charset=utf-8',
+						'Cache-Control': 'public, max-age=3600',
+					},
+				});
+			}
+
 			// If no programid is provided, serve the programs listing page
 			if (!programId) {
 				const htmlContent = getProgramsHTML();
@@ -490,14 +437,7 @@ export default {
 				validatedFileType = fileType;
 			}
 
-			// Fetch episodes and program info in parallel
-			const episodesUrl = `https://api.sr.se/api/v2/episodes/index?programid=${programId}&format=json&size=100`;
-			const [episodesResponse, program] = await Promise.all([fetchSRData(episodesUrl), fetchProgramInfo(programId)]);
-
-			let episodes: SREpisode[] = [];
-			if (episodesResponse.episodes) {
-				episodes = Array.isArray(episodesResponse.episodes) ? episodesResponse.episodes : [episodesResponse.episodes];
-			}
+			const [episodes, program] = await Promise.all([fetchEpisodes(programId), fetchProgramInfo(programId)]);
 
 			if (episodes.length === 0) {
 				return new Response(`No episodes found for program ID: ${programId}`, {
@@ -506,7 +446,17 @@ export default {
 				});
 			}
 
-			// Generate RSS feed
+			const hasRequestedAudio = episodes.some((episode) =>
+				validatedFileType === 'broadcast' ? episode.audio?.broadcast : episode.audio?.podcast
+			);
+
+			if (!hasRequestedAudio) {
+				return new Response(`No ${validatedFileType} episodes found for program ID: ${programId}`, {
+					status: 404,
+					headers: { 'Content-Type': 'text/plain' },
+				});
+			}
+
 			const feedUrl = request.url;
 			const rssContent = generatePodcastRSS(episodes, program, feedUrl, validatedFileType);
 

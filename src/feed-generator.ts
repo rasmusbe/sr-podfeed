@@ -1,46 +1,46 @@
 import { XMLBuilder } from 'fast-xml-parser';
 
+const SR_API_BASE = 'https://app-api.sr.se';
+
+interface SRImageVariants {
+	square1x1?: {
+		variants?: Array<{ url: string; width: number; height: number }>;
+	};
+}
+
+interface SRAudioVariant {
+	url: string;
+	bitrate: number;
+}
+
+interface SRAudioTrack {
+	id: number;
+	duration: { seconds: number };
+	mimeType: string;
+	variants: {
+		standard: SRAudioVariant | null;
+		high: SRAudioVariant | null;
+		low: SRAudioVariant | null;
+	};
+}
+
+export interface SREpisodeAudio {
+	withOrWithoutMusic: boolean;
+	podcast: SRAudioTrack | null;
+	broadcast: SRAudioTrack | null;
+}
+
 export interface SREpisode {
 	id: string;
 	title: string;
 	description: string;
-	publishdateutc: string;
+	published: string;
 	url: string;
-	imageurl?: string;
-	listenpodfile?: {
-		url: string;
-		duration: number;
-		filesizeinbytes: number;
-		title?: string;
-		description?: string;
-	};
-	downloadpodfile?: {
-		url: string;
-		duration: number;
-		filesizeinbytes: number;
-		title?: string;
-		description?: string;
-	};
-	broadcast?: {
-		availablestoputc?: string;
-		playlist?: {
-			id: string;
-			url: string;
-			statkey: string;
-			duration: number;
-			publishdateutc: string;
-		};
-		broadcastfiles?: Array<{
-			id: string;
-			url: string;
-			statkey: string;
-			duration: number;
-			publishdateutc: string;
-		}>;
-	};
+	imageUrl?: string;
+	audio?: SREpisodeAudio;
 	program: {
 		id: string;
-		name: string;
+		title: string;
 	};
 }
 
@@ -50,47 +50,145 @@ export interface SRProgram {
 	description?: string;
 	programimage?: string;
 	programurl?: string;
+	archived?: boolean;
+	hasPod?: boolean;
+	hasBroadcast?: boolean;
 	category?: {
 		id: number;
 		name: string;
 	};
-	channel?: {
-		name: string;
+}
+
+interface SRApiProgram {
+	id: number;
+	title: string;
+	description?: string;
+	image?: SRImageVariants;
+	url?: string;
+	archived?: boolean;
+	programCategories?: Array<{ id: number; name: string }>;
+}
+
+interface SRApiEpisode {
+	id: number;
+	title: string;
+	description?: string;
+	published?: string;
+	url?: string;
+	image?: SRImageVariants;
+	audio?: {
+		withOrWithoutMusic?: boolean;
+		podcast?: SRAudioTrack | null;
+		broadcast?: SRAudioTrack | null;
+	};
+	program?: {
+		id: number;
+		title: string;
 	};
 }
 
-// Mapping from Swedish Radio categories to iTunes categories
+function pickImageUrl(image?: SRImageVariants, preferredWidth = 1024): string {
+	const variants = image?.square1x1?.variants;
+	if (!variants?.length) {
+		return '';
+	}
+
+	const match = variants.find((v) => v.width === preferredWidth);
+	return match?.url ?? variants[0].url;
+}
+
+function mapAudioTrack(track: SRAudioTrack | null | undefined): {
+	url: string;
+	duration: number;
+	mimeType: string;
+} | null {
+	const variant = track?.variants.standard ?? track?.variants.high ?? track?.variants.low;
+	if (!track || !variant?.url) {
+		return null;
+	}
+
+	return {
+		url: variant.url,
+		duration: track.duration?.seconds ?? 0,
+		mimeType: track.mimeType ?? 'audio/mpeg',
+	};
+}
+
+export function mapEpisodeAudioCapabilities(audio?: SREpisodeAudio): {
+	hasPod: boolean;
+	hasBroadcast: boolean;
+} {
+	const hasPod = !!audio?.podcast;
+	const hasBroadcast = !!audio?.broadcast && (!!audio.withOrWithoutMusic || !hasPod);
+	return { hasPod, hasBroadcast };
+}
+
+export function mapApiProgram(program: SRApiProgram, audio?: SREpisodeAudio): SRProgram {
+	const { hasPod, hasBroadcast } = mapEpisodeAudioCapabilities(audio);
+	const category = program.programCategories?.[0];
+
+	return {
+		id: String(program.id),
+		name: program.title,
+		description: program.description ?? '',
+		programimage: pickImageUrl(program.image),
+		programurl: program.url ?? '',
+		archived: program.archived ?? false,
+		hasPod,
+		hasBroadcast,
+		category: category
+			? {
+					id: category.id,
+					name: category.name,
+			  }
+			: undefined,
+	};
+}
+
+export function mapApiEpisode(episode: SRApiEpisode): SREpisode {
+	return {
+		id: String(episode.id),
+		title: episode.title,
+		description: episode.description ?? '',
+		published: episode.published ?? '',
+		url: episode.url ?? '',
+		imageUrl: pickImageUrl(episode.image),
+		audio: episode.audio
+			? {
+					withOrWithoutMusic: episode.audio.withOrWithoutMusic ?? false,
+					podcast: episode.audio.podcast ?? null,
+					broadcast: episode.audio.broadcast ?? null,
+			  }
+			: undefined,
+		program: {
+			id: String(episode.program?.id ?? ''),
+			title: episode.program?.title ?? '',
+		},
+	};
+}
+
 function mapSRCategoryToiTunes(srCategoryId?: number): { category: string; subcategory?: string } {
 	if (!srCategoryId) {
 		return { category: 'Society & Culture' };
 	}
 
 	const categoryMap: Record<number, { category: string; subcategory?: string }> = {
-		// Children's programs
-		2: { category: 'Kids & Family', subcategory: 'Stories for Kids' }, // Barn 3 - 8 år
-		132: { category: 'Kids & Family', subcategory: 'Education for Kids' }, // Barn 9 - 13 år
-
-		// Content types
-		82: { category: 'Society & Culture', subcategory: 'Documentary' }, // Dokumentär
-		134: { category: 'Fiction', subcategory: 'Drama' }, // Drama
-		133: { category: 'Comedy' }, // Humor
-
-		// Subject areas
-		135: { category: 'Business' }, // Ekonomi
-		136: { category: 'History' }, // Historia
-		3: { category: 'Arts' }, // Kultur/Nöje
-		14: { category: 'Health & Fitness' }, // Livsstil
-		4: { category: 'Religion & Spirituality', subcategory: 'Philosophy' }, // Livsåskådning
-		5: { category: 'Music' }, // Musik
-		12: { category: 'Science', subcategory: 'Nature' }, // Vetenskap/Miljö
-
-		// News and society
-		11: { category: 'News' }, // News in other languages
-		68: { category: 'News', subcategory: 'Daily News' }, // Nyheter
-		7: { category: 'Society & Culture' }, // Samhälle
-
-		// Sports
-		10: { category: 'Sports' }, // Sport
+		2: { category: 'Kids & Family', subcategory: 'Stories for Kids' },
+		132: { category: 'Kids & Family', subcategory: 'Education for Kids' },
+		82: { category: 'Society & Culture', subcategory: 'Documentary' },
+		134: { category: 'Fiction', subcategory: 'Drama' },
+		133: { category: 'Comedy' },
+		135: { category: 'Business' },
+		136: { category: 'History' },
+		3: { category: 'Arts' },
+		14: { category: 'Health & Fitness' },
+		4: { category: 'Religion & Spirituality', subcategory: 'Philosophy' },
+		5: { category: 'Music' },
+		12: { category: 'Science', subcategory: 'Nature' },
+		11: { category: 'News' },
+		68: { category: 'News', subcategory: 'Daily News' },
+		7: { category: 'Society & Culture' },
+		10: { category: 'Sports' },
 	};
 
 	return categoryMap[srCategoryId] || { category: 'Society & Culture' };
@@ -99,35 +197,30 @@ function mapSRCategoryToiTunes(srCategoryId?: number): { category: string; subca
 function formatRFC2822Date(dateString: string): string {
 	let date: Date;
 
-	// Handle .NET JSON date format: "/Date(1746158460000)/"
 	const dotNetDateMatch = dateString.match(/\/Date\((\d+)\)\//);
 	if (dotNetDateMatch) {
-		const timestamp = parseInt(dotNetDateMatch[1], 10);
-		date = new Date(timestamp);
+		date = new Date(parseInt(dotNetDateMatch[1], 10));
 	} else {
-		// Handle SR API date format: "2012-09-15 18:03:00Z"
-		// Convert to ISO format if needed by replacing space with 'T'
 		let isoDateString = dateString;
 		if (dateString.includes(' ') && dateString.endsWith('Z')) {
 			isoDateString = dateString.replace(' ', 'T');
 		}
-
 		date = new Date(isoDateString);
 	}
 
-	// Check if date is valid
 	if (isNaN(date.getTime())) {
 		console.error(`Invalid date string: ${dateString}`);
-		return ''; // Return empty string for invalid dates
+		return '';
 	}
 
 	return date.toUTCString();
 }
 
-export async function fetchSRData(url: string): Promise<any> {
-	const response = await fetch(url, {
+export async function fetchSRData<T>(path: string): Promise<T> {
+	const response = await fetch(`${SR_API_BASE}${path}`, {
 		headers: {
-			'User-Agent': 'Play/3435 CFNetwork/3826.500.131 Darwin/24.5.0',
+			Accept: 'application/json',
+			'User-Agent': 'se.sr.podcastspelare/26.6.4 (iPhone; iOS 26.5)',
 		},
 	});
 
@@ -135,36 +228,79 @@ export async function fetchSRData(url: string): Promise<any> {
 		throw new Error(`HTTP ${response.status}: ${response.statusText}`);
 	}
 
-	return await response.json();
+	return (await response.json()) as T;
 }
 
 export async function fetchProgramInfo(programId: string): Promise<SRProgram | null> {
 	try {
-		const url = `https://api.sr.se/api/v2/programs/${programId}?format=json`;
-		const data = await fetchSRData(url);
-
-		if (data?.program) {
-			const program = data.program;
-			return {
-				id: String(program.id || programId),
-				name: program.name || '',
-				description: program.description || '',
-				programimage: program.programimage || '',
-				programurl: program.programurl || '',
-				category: program.programcategory
-					? {
-							id: program.programcategory.id,
-							name: program.programcategory.name,
-					  }
-					: undefined,
-			};
-		}
-
-		return null;
+		const program = await fetchSRData<SRApiProgram>(`/programs/${programId}`);
+		return mapApiProgram(program);
 	} catch (error) {
 		console.error('Failed to fetch program info:', error);
 		return null;
 	}
+}
+
+export async function fetchEpisodes(programId: string, take = 100): Promise<SREpisode[]> {
+	const data = await fetchSRData<{ items: SRApiEpisode[] }>(
+		`/episodes?programId=${programId}&skip=0&take=${take}&upcoming=false&sortDirection=desc`
+	);
+
+	return (data.items ?? []).map(mapApiEpisode);
+}
+
+async function fetchLatestEpisodeAudio(programId: string): Promise<SREpisodeAudio | undefined> {
+	try {
+		const data = await fetchSRData<{ items: SRApiEpisode[] }>(
+			`/episodes?programId=${programId}&skip=0&take=1&upcoming=false&sortDirection=desc`
+		);
+		const episode = data.items?.[0];
+		if (!episode?.audio) {
+			return undefined;
+		}
+
+		return {
+			withOrWithoutMusic: episode.audio.withOrWithoutMusic ?? false,
+			podcast: episode.audio.podcast ?? null,
+			broadcast: episode.audio.broadcast ?? null,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+async function mapWithConcurrency<T, R>(
+	items: T[],
+	concurrency: number,
+	mapper: (item: T) => Promise<R>
+): Promise<R[]> {
+	const results: R[] = new Array(items.length);
+	let index = 0;
+
+	async function worker() {
+		while (index < items.length) {
+			const currentIndex = index++;
+			results[currentIndex] = await mapper(items[currentIndex]);
+		}
+	}
+
+	await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
+	return results;
+}
+
+export async function fetchPrograms(): Promise<SRProgram[]> {
+	const data = await fetchSRData<{ items: SRApiProgram[] }>('/programs?skip=0&take=10000');
+	const apiPrograms = data.items ?? [];
+
+	const audioResults = await mapWithConcurrency(apiPrograms, 50, async (program) => ({
+		program,
+		audio: await fetchLatestEpisodeAudio(String(program.id)),
+	}));
+
+	return audioResults
+		.map(({ program, audio }) => mapApiProgram(program, audio))
+		.filter((program) => program.hasPod || program.hasBroadcast)
+		.sort((a, b) => a.name.localeCompare(b.name, 'sv'));
 }
 
 export function generatePodcastRSS(
@@ -174,15 +310,12 @@ export function generatePodcastRSS(
 	fileType: 'download' | 'broadcast' = 'download'
 ): string {
 	const firstEpisode = episodes[0];
-	const programName = program?.name || firstEpisode?.program?.name || 'Unknown Program';
+	const programName = program?.name || firstEpisode?.program?.title || 'Unknown Program';
 	const programDescription = program?.description || `Episodes from ${programName}`;
-	const programImage = program?.programimage || firstEpisode?.imageurl || '';
+	const programImage = program?.programimage || firstEpisode?.imageUrl || '';
 	const programUrl = program?.programurl || firstEpisode?.url || '';
-
-	// Map SR category to iTunes category
 	const itunesCategory = mapSRCategoryToiTunes(program?.category?.id);
 
-	// Build RSS structure as JavaScript object
 	const rssObj: any = {
 		'?xml': {
 			'@_version': '1.0',
@@ -208,7 +341,6 @@ export function generatePodcastRSS(
 		},
 	};
 
-	// Add iTunes category
 	if (itunesCategory.subcategory) {
 		rssObj.rss.channel['itunes:category'] = {
 			'@_text': itunesCategory.category,
@@ -222,7 +354,6 @@ export function generatePodcastRSS(
 		};
 	}
 
-	// Add optional channel elements
 	if (programImage) {
 		rssObj.rss.channel['itunes:image'] = {
 			'@_href': programImage,
@@ -237,57 +368,24 @@ export function generatePodcastRSS(
 		};
 	}
 
-	// Add episodes
 	for (const episode of episodes) {
-		// Select pod file based on fileType parameter
-		let podFile;
-		if (fileType === 'broadcast') {
-			// For broadcast, get the first broadcast file from the array
-			const broadcastFiles = episode.broadcast?.broadcastfiles;
+		const audioFile =
+			fileType === 'broadcast'
+				? mapAudioTrack(episode.audio?.broadcast ?? null)
+				: mapAudioTrack(episode.audio?.podcast ?? null);
 
-			if (broadcastFiles && broadcastFiles.length > 0) {
-				const broadcastFile = broadcastFiles[0];
-				// Create a compatible interface for broadcast files
-				podFile = {
-					url: broadcastFile.url,
-					duration: broadcastFile.duration,
-					filesizeinbytes: 0, // Broadcast files don't have filesize
-					title: episode.title, // Use episode title since broadcast files don't have title
-					description: episode.description, // Use episode description since broadcast files don't have description
-				};
-			} else {
-				// Skip episodes without broadcast files when filetype=broadcast
-				console.log(`Skipping episode ${episode.id}: no broadcast file available`);
-				continue;
-			}
-		} else {
-			podFile = episode.downloadpodfile || episode.listenpodfile;
-		}
-
-		if (!podFile || !podFile.url) {
-			console.log(`Skipping episode ${episode.id}: no audio file available`);
+		if (!audioFile) {
+			console.log(`Skipping episode ${episode.id}: no ${fileType} audio available`);
 			continue;
 		}
 
-		const episodeTitle = episode.title || podFile.title || `Episode ${episode.id}`;
-		const episodeDescription = episode.description || podFile.description || '';
-		const pubDate = episode.publishdateutc ? formatRFC2822Date(episode.publishdateutc) : '';
-		const duration = podFile.duration || 0;
-		const fileSize = podFile.filesizeinbytes || 0;
-
-		// Determine MIME type based on URL extension
-		let mimeType = 'audio/mpeg';
-		if (podFile.url.includes('.m4a') || podFile.url.includes('.mp4')) {
-			mimeType = 'audio/mp4';
-		}
-
 		const itemObj: any = {
-			title: episodeTitle,
-			description: episodeDescription,
+			title: episode.title || `Episode ${episode.id}`,
+			description: episode.description || '',
 			enclosure: {
-				'@_url': podFile.url,
-				'@_length': String(fileSize),
-				'@_type': mimeType,
+				'@_url': audioFile.url,
+				'@_length': '0',
+				'@_type': audioFile.mimeType,
 			},
 			guid: {
 				'@_isPermaLink': 'false',
@@ -296,28 +394,30 @@ export function generatePodcastRSS(
 			'itunes:explicit': 'false',
 		};
 
-		if (pubDate) {
-			itemObj.pubDate = pubDate;
+		if (episode.published) {
+			const pubDate = formatRFC2822Date(episode.published);
+			if (pubDate) {
+				itemObj.pubDate = pubDate;
+			}
 		}
 
-		if (duration > 0) {
-			itemObj['itunes:duration'] = String(duration);
+		if (audioFile.duration > 0) {
+			itemObj['itunes:duration'] = String(audioFile.duration);
 		}
 
 		if (episode.url) {
 			itemObj.link = episode.url;
 		}
 
-		if (episode.imageurl) {
+		if (episode.imageUrl) {
 			itemObj['itunes:image'] = {
-				'@_href': episode.imageurl,
+				'@_href': episode.imageUrl,
 			};
 		}
 
 		rssObj.rss.channel.item.push(itemObj);
 	}
 
-	// Build XML using fast-xml-parser
 	const builder = new XMLBuilder({
 		attributeNamePrefix: '@_',
 		ignoreAttributes: false,
